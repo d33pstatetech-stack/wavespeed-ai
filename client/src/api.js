@@ -160,10 +160,13 @@ export async function saveLlmConfig(config) {
   }).catch(() => {});
 }
 
-// Streaming enhance — real protocol: POST {rawPrompt, modelId, params} →
+// Streaming enhance — real protocol: POST {rawPrompt, modelId, params, modality} →
 // SSE OpenAI-style chunks (choices[0].delta.content) + {history_id} event,
 // X-Provider-Used / X-Model-Used headers, JSON fallback {enhanced,…}.
-export async function streamEnhance({ rawPrompt, modelId, params, signal, onToken, onMeta }) {
+// `modality` ('image' | 'video' | null) is the client's own read of the selected
+// model; the Worker prefers it over its own derivation so a mis-classified
+// model row cannot hand an image target the video template.
+export async function streamEnhance({ rawPrompt, modelId, params, modality, signal, onToken, onMeta }) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 50000);
   const onAbort = () => ctrl.abort();
@@ -172,7 +175,7 @@ export async function streamEnhance({ rawPrompt, modelId, params, signal, onToke
     const res = await fetch(`${API}/api/enhance`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ rawPrompt, modelId, params }),
+      body: JSON.stringify({ rawPrompt, modelId, params, ...(modality ? { modality } : {}) }),
       signal: ctrl.signal,
     });
     clearTimeout(timer);
@@ -242,16 +245,32 @@ export async function streamEnhance({ rawPrompt, modelId, params, signal, onToke
   }
 }
 
-// Add-from-URL: resolve an HF/CivitAI model-card URL to LoRA file(s).
-export async function resolveLoraUrl(url) {
-  const res = await fetch(`${API}/api/lora/resolve`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url }),
-  });
-  const data = await json(res);
-  if (!res.ok) throw new Error(errText(data.error, `Resolve failed (${res.status})`));
-  return data;
+// Add-from-URL: resolve an HF/CivitAI model-card URL (or direct .safetensors
+// file URL) to LoRA file(s). 60s client timeout so a dead CDN host fails
+// visibly instead of hanging the button.
+export async function resolveLoraUrl(url, opts = {}) {
+  const timeoutMs = opts.timeoutMs ?? 60000;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const onAbort = () => ctrl.abort();
+  opts.signal && opts.signal.addEventListener('abort', onAbort);
+  try {
+    const res = await fetch(`${API}/api/lora/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url }),
+      signal: ctrl.signal,
+    });
+    const data = await json(res);
+    if (!res.ok) throw new Error(errText(data.error, `Resolve failed (${res.status})`));
+    return data;
+  } catch (e) {
+    if (e?.name === 'AbortError') throw new Error('Resolve timed out after 60s — the host may be unreachable or the CDN link expired');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    opts.signal && opts.signal.removeEventListener('abort', onAbort);
+  }
 }
 
 export async function fetchCustomLoras() {
@@ -276,6 +295,37 @@ export async function deleteCustomLora(id) {
   const res = await fetch(`${API}/api/loras/custom/${id}`, { method: 'DELETE' });
   const data = await json(res);
   if (!res.ok) throw new Error(errText(data.error, `Delete failed (${res.status})`));
+  return data;
+}
+
+// Central LoRA repository (read-only Phase A). Returns the raw rows; callers
+// in lib/api.js wrap fail-soft. Pre-migration DBs get {loras:[]} (200).
+export async function fetchLibrary() {
+  const res = await fetch(`${API}/api/loras/library`);
+  const data = await json(res);
+  if (!res.ok) throw new Error(errText(data.error, `Library failed (${res.status})`));
+  return Array.isArray(data.loras) ? data.loras : [];
+}
+
+// Run-confirmed LoRA ↔ model pairs. Returns raw rows
+// [{lora_id, model_id, app, job_id, ran_at}].
+export async function fetchVerifications() {
+  const res = await fetch(`${API}/api/loras/verifications`);
+  const data = await json(res);
+  if (!res.ok) throw new Error(errText(data.error, `Verifications failed (${res.status})`));
+  return Array.isArray(data.verifications) ? data.verifications : [];
+}
+
+// K5 — LoRA↔model pairs proven by 4-5★ rated runs in shared HISTORY.
+// Returns the whole payload ({min_runs, min_solo, pairs, norm, scanned});
+// setRunEvidence picks the rows the Worker already flagged green. Returns null
+// (not []) when the endpoint is missing or unreachable, so the caller can tell
+// "no evidence" from "empty evidence" — both of which leave behaviour as it was.
+export async function fetchLoraEvidence() {
+  const res = await fetch(`${API}/api/loras/evidence`);
+  const data = await json(res);
+  if (!res.ok) throw new Error(errText(data.error, `Evidence failed (${res.status})`));
+  if (!data || typeof data !== 'object' || (!Array.isArray(data.pairs) && !Array.isArray(data.norm))) return null;
   return data;
 }
 
