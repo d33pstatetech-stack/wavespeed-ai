@@ -4,6 +4,19 @@ export function getParamType(name, spec = {}) {
   if (name === 'image_url' || (name.includes('image') && spec.format === 'uri')) return 'image';
   if (name === 'images_list' || (name.includes('image') && spec.type === 'array')) return 'image_array';
   if (name === 'last_image') return 'image';
+  // Bare `image` (no format: uri) is what video-model schemas declare
+  // (e.g. image-to-video `image: {type:'string'}`). Without this the field
+  // renders as a text box with no upload and no Pick-from-R2. Replicate's
+  // getParamType accepts name === 'image' for the same reason.
+  if (name === 'image' || name === 'mask') return 'image';
+  // *_image / *_mask URL params (face_image, mask_image, start_image,
+  // background_image, ...). Excludes sizes, seeds, toggles and blobs, which
+  // merely contain the word. Type-gated so numbers/booleans never match.
+  if (
+    /(_image|_images|_mask)$/.test(name) &&
+    !/(size|data|seed|count|search|autofix)$/.test(name) &&
+    spec.type !== 'boolean' && spec.type !== 'number' && spec.type !== 'integer'
+  ) return spec.type === 'array' ? 'image_array' : 'image';
   if (spec.options && spec.options.length > 0) return 'select';
   if (spec.type === 'number' && spec.min !== undefined && spec.max !== undefined) return 'range';
   if (isScaleParam(name, spec)) return 'range';
